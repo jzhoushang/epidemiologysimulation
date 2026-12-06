@@ -1,13 +1,14 @@
 using EpidemiologySimulation
 
-sim_params = SimulationParams(; disease_params = COVIDLIKE_PARAMS, max_days = 10)
+sim_params = SimulationParams(; disease_params = COVIDLIKE_PARAMS, max_days = 100)
 
 println("Loading population data...")
-living_raster = load_population_data("data/usa_pd_2020_1km.tif", sim_params)
-println("Loaded $(sum(skipmissing(living_raster))) people")
+population_raster = load_population_data("data/usa_pd_2020_1km.tif", sim_params)
+println("Loaded $(sum(skipmissing(population_raster))) people")
 
 println("Loading airport data...")
-airports = load_airports("data/large-airports.csv", living_raster)
+airports = load_airports("data/large-airports.csv", population_raster)
 println("Loaded $(length(airports)) airports")
 
-record_simulation!(sim_params, living_raster, airports, "plots/covid_50_slow_airports.mp4")
+compartments = create_compartments(sim_params, population_raster)
+record_simulation!(sim_params, compartments, airports, "plots/covid_test_occupancy.mp4"; framerate=30)
