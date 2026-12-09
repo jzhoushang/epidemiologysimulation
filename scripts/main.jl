@@ -11,4 +11,4 @@ airports = load_airports("data/large-airports.csv", population_raster)
 println("Loaded $(length(airports)) airports")
 
 compartments = create_compartments(sim_params, population_raster)
-record_simulation!(sim_params, compartments, airports, "plots/covid_test_occupancy.mp4"; framerate=30)
+record_simulation!(sim_params, compartments, airports, "plots/covid_faster_occupancy.mp4"; framerate=30)

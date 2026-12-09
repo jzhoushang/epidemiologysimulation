@@ -3,7 +3,7 @@ using Profile
 using ProfileView
 
 pre_run = SimulationParams(; disease_params = COVIDLIKE_PARAMS, max_days = 1)
-sim_params = SimulationParams(; disease_params = COVIDLIKE_PARAMS, max_days = 100)
+sim_params = SimulationParams(; disease_params = COVIDLIKE_PARAMS, max_days = 10)
 
 println("Loading population data...")
 population_raster = load_population_data("data/usa_pd_2020_1km.tif", pre_run)

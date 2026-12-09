@@ -18,7 +18,8 @@ using Base.Threads
 export DiseaseParams, COVIDLIKE_PARAMS, SimulationParams, load_population_data, load_airports, record_simulation!, create_compartments
 
 function contacts_distribution_function(i::Int, j::Int, radius::Int)::Int
-    (i == 0 && j == 0) && return 3
+    (i == 0 && j == 0) && return 5
+    # (4*i^2 + 4*j^2 <= radius^2) && return 2
     (i^2 + j^2 <= radius^2) && return 1
     return 0
 end
@@ -75,7 +76,7 @@ const COVIDLIKE_PARAMS = DiseaseParams( ;
 )
 
 Base.@kwdef struct SimulationParams
-    spread_radius::Int = 4
+    spread_radius::Int = 3
     airport_contact_proportion::Float64 = 0.001
     cell_size::Float64 = 1/120
     step_size::Int = 5
@@ -200,13 +201,14 @@ end
 
 function rand_occupancy_with_replacement(N::Int, K::Int)::Int
     (N == 0 || K == 0) && return 0
-    K == 1 && return 1
+    (N == 1 || K == 1) && return 1
+    (K > N * 16) && return N
 
     logK = log(K)
     occupied = 0
     draws = 0
     while occupied < K
-        denom = logK - log(occupied)
+        denom = logK - log(Float32(occupied))
         draws += unsafe_trunc(Int, randexp() / denom) + 1
         draws > N && break
         occupied += 1
@@ -277,15 +279,9 @@ function simulate_day!(
             exposed = compartments.exposed_matrix[dI]
 
             infected_contacts += 
-                rand(Binomial(
-                    rand_occupancy_with_replacement(infected * sim_params.max_contacts_distribution[idx], total),
-                    susceptible / total
-                ))
+                rand_occupancy_with_replacement(infected * sim_params.max_contacts_distribution[idx], total)
             exposed_contacts += 
-                rand(Binomial(
-                    rand_occupancy_with_replacement(exposed * sim_params.max_contacts_distribution[idx], total),
-                    susceptible / total
-                ))
+                rand_occupancy_with_replacement(exposed * sim_params.max_contacts_distribution[idx], total)
         end
 
         compartments.new_infected_matrix[I] += infected_contacts
@@ -308,7 +304,7 @@ function simulate_day!(
         )
 
         total_contacts = susceptible_contacts + exposed_contacts + infected_contacts + recovered_contacts
-        passengers = floor(Int, sim_params.airport_contact_proportion * total_contacts)
+        passengers = round(Int, sim_params.airport_contact_proportion * total_contacts)
 
         for dI in airports
             dI == I && continue
@@ -330,13 +326,13 @@ function simulate_day!(
                 compartments.infected_matrix[I] +
                 compartments.recovered_matrix[I]
 
-        expected_infected = compartments.new_infected_matrix[I] * compartments.susceptible_matrix[I] / total
-        expected_exposed = compartments.new_exposed_matrix[I] * compartments.susceptible_matrix[I] / total
+        expected_infected = rand(Binomial(compartments.new_infected_matrix[I], compartments.susceptible_matrix[I] / total))
+        expected_exposed = rand(Binomial(compartments.new_exposed_matrix[I], compartments.susceptible_matrix[I] / total))
 
         change = min(
             susceptible,
-            rand(Binomial(round(Int, expected_infected), sim_params.spread_rate))
-            + rand(Binomial(round(Int, expected_exposed), sim_params.incubation_spread_rate))
+            rand(Binomial(expected_infected, sim_params.spread_rate))
+            + rand(Binomial(expected_exposed, sim_params.incubation_spread_rate))
         )
         compartments.exposed_matrix[I] += change
         compartments.susceptible_matrix[I] -= change
