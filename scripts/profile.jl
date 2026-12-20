@@ -14,10 +14,10 @@ airports = load_airports("data/large-airports.csv", population_raster)
 println("Loaded $(length(airports)) airports")
 
 compartments = create_compartments(pre_run, population_raster)
-record_simulation!(pre_run, compartments, airports, "plots/covid_profiling.mp4"; framerate=30)
+run_simulation!(pre_run, compartments, airports)
 
 Profile.clear()
-@profile record_simulation!(sim_params, compartments, airports, "plots/covid_profiling.mp4"; framerate=30)
+@profile run_simulation!(sim_params, compartments, airports)
 
-Profile.print(format=:flat, sortedby=:count)
-ProfileView.view()
+Profile.print(IOContext(stdout, :displaysize => (24, 500)), sortedby=:count)
+# ProfileView.view()
