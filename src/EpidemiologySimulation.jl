@@ -15,11 +15,11 @@ using StatsBase
 
 using Base.Threads
 
-export DiseaseParams, COVIDLIKE_PARAMS, SimulationParams, load_population_data, load_airports, record_simulation!, run_simulation!, create_compartments
+export DiseaseParams, COVIDLIKE_PARAMS, SimulationParams, load_population_data, load_airports, record_simulation!, run_simulation!, create_compartments, compute_airport_weights
 
-function square_distance_in_circle(i::Int, j::Int, radius::Int)::Float64
-    i^2 + j^2 <= radius^2 && return 1
-    return -1
+function default_distance_function(i::Int, j::Int, radius::Int)::Float64
+    i^2 + j^2 <= radius^2 && return exp(-(i^2 + j^2) / (2 * radius))
+    return 0.0
 end
 
 function colorscale(x)::Float64
@@ -46,32 +46,35 @@ Base.@kwdef struct DiseaseParams
     expected_disease_duration::Int = 14
 end
 
-function mean_missing_aware(itr)
-    total = 0
-    acc = zero(nonmissingtype(eltype(itr)))
-    for item in itr
-        ismissing(item) && continue
-        acc += item
-        total += 1
-    end
-    if total == 0
-        return missing
-    end
-    return acc / total
-end
-
-
 const COVIDLIKE_PARAMS = DiseaseParams( ;
-    death_rate = 0.01, # Death rate
-    recovery_rate = 0.99, # Recovery rate
-    spread_rate = 0.01, # Secondary attack rate
+    death_rate = 0.01,
+    recovery_rate = 0.99,
+    spread_rate = 0.01,
 
     incubation_spread_rate = 0.03,
     expected_incubation_duration = 5,
 
-    p0_longitude = -122.3, # Patient zero longitude (SEA)
-    p0_latitude = 47.4 # Patient zero latitude (SEA)
+    p0_longitude = -122.3,
+    p0_latitude = 47.4,
+    p0_count = 5
 )
+
+Base.@kwdef struct SpreadMechanism
+    radius::Int
+    distance_function = default_distance_function
+
+    width::Int = 2 * radius + 1
+    center_x::Int = radius + 1
+    center::CartesianIndex{2} = CartesianIndex(center_x, center_x)
+    distance_table::Matrix{Float64} = begin
+        raw = [distance_function(
+            i - center_x,
+            j - center_x,
+            radius
+        ) for i in 1:width, j in 1:width]
+        raw ./ sum(raw)
+    end
+end
 
 Base.@kwdef struct SimulationParams
     cell_size::Float64 = 1/120
@@ -79,27 +82,20 @@ Base.@kwdef struct SimulationParams
     max_days::Int = 10000
     disease_params::DiseaseParams
 
-    airport_contact_proportion::Float64 = 0.0007
-    airport_airplane_chance::Float64 = 1/14
+    airport_contact_proportion::Float64 = 0.005
+    tempering_exponent::Float64 = 5
     
-    spread_radius::Int = 5
-    major_spread_radius::Int = 20
-    saturated_contacts::Int = 3
-    scaling_exponent::Float64 = 0.000005
+    spread_radius::Int = 4
+    saturated_contacts::Int = 25
+    min_contacts::Int = 8
+    scaling_exponent::Float64 = 1e-5
+    gravity_exponent::Float64 = 0.7
     
-    spread_width::Int = 2 * spread_radius + 1
-    spread_center_x::Int = spread_radius + 1
-    spread_center::CartesianIndex{2} = CartesianIndex(spread_center_x, spread_center_x)
-    distance_table::Matrix{Float64} = [
-        square_distance_in_circle(
-            i - spread_center_x,
-            j - spread_center_x,
-            spread_radius
-        ) for i in 1:spread_width, j in 1:spread_width
-    ]
+    spread_mechanism::SpreadMechanism = SpreadMechanism(; radius=spread_radius)
 
-    death_rate::Float64 = 1 - (1 - disease_params.death_rate) ^ (1 / disease_params.expected_disease_duration)
-    recovery_rate::Float64 = 1 - (1 - disease_params.recovery_rate) ^ (1 / disease_params.expected_disease_duration)
+    exit_rate::Float64 = 1 / disease_params.expected_disease_duration
+    death_rate::Float64 = disease_params.death_rate * exit_rate
+    recovery_rate::Float64 = disease_params.recovery_rate * exit_rate
     adjusted_recovery_rate::Float64 = recovery_rate / (1 - death_rate)
     spread_rate::Float64 = disease_params.spread_rate
 
@@ -115,19 +111,47 @@ end
 Base.@kwdef struct SimulationCompartments
     susceptible_matrix::Matrix{Int}
     valid_matrix::Matrix{Bool}
+    gravity_weights::Matrix{Float64}
 
-    exposed_matrix::Matrix{Int} = zero.(susceptible_matrix)
-    infected_matrix::Matrix{Int} = zero.(susceptible_matrix)
-    recovered_matrix::Matrix{Int} = zero.(susceptible_matrix)
-    dead_matrix::Matrix{Int} = zero.(susceptible_matrix)
-    new_exposed_matrix::Matrix{Float64} = float.(zero.(infected_matrix))
-    new_infected_matrix::Matrix{Float64} = float.(zero.(infected_matrix))
+    exposed_matrix::Matrix{Int} = zero(susceptible_matrix)
+    infected_matrix::Matrix{Int} = zero(susceptible_matrix)
+    recovered_matrix::Matrix{Int} = zero(susceptible_matrix)
+    dead_matrix::Matrix{Int} = zero(susceptible_matrix)
+    new_exposed_matrix::Matrix{Float64} = zeros(Float64, size(infected_matrix))
+    new_infected_matrix::Matrix{Float64} = zeros(Float64, size(infected_matrix))
+end
+
+function compute_gravity_norm(
+    sim_params::SimulationParams,
+    pop::Matrix{Int},
+    valid_matrix::Matrix{Bool}
+)::Matrix{Float64}
+    weights = zeros(Float64, size(pop))
+
+    @inbounds @threads for dI in CartesianIndices(pop)
+        valid_matrix[dI] || continue
+        sm = sim_params.spread_mechanism
+        acc = 0.0
+        for idx in CartesianIndices(sm.distance_table)
+            w = sm.distance_table[idx]
+            w == 0.0 && continue
+            k = dI + idx - sm.center
+            checkbounds(Bool, pop, k) || continue
+            valid_matrix[k] || continue
+            acc += (pop[k] ^ sim_params.gravity_exponent) * w
+        end
+        weights[dI] = max(acc, 1e-12)
+    end
+    return weights
 end
 
 function create_compartments(sim_params::SimulationParams, raster::Raster{<:Union{Missing, Int}, 2})::SimulationCompartments
     valid_raster = .!ismissing.(raster)
+    valid_matrix = Matrix(parent(parent(valid_raster)))
+    pop = parent(parent(coalesce.(raster, 0)))
+    weights = compute_gravity_norm(sim_params, pop, valid_matrix)
     
-    compartments = SimulationCompartments(; susceptible_matrix = parent(coalesce.(raster, 0)), valid_matrix = parent(valid_raster))
+    compartments = SimulationCompartments(; susceptible_matrix = pop, valid_matrix = valid_matrix, gravity_weights = weights)
 
     p0_idx = CartesianIndex(Dimensions.dims2indices(raster, (X(Near(sim_params.p0_longitude)), Y(Near(sim_params.p0_latitude)))))
     compartments.exposed_matrix[p0_idx] += sim_params.p0_count
@@ -174,6 +198,20 @@ const GREEN = colorant"#89B6A5"
 const GREY = colorant"#989788"
 const WHITE = colorant"#F4FAFF"
 
+function mean_missing_aware(itr)
+    total = 0
+    acc = zero(nonmissingtype(eltype(itr)))
+    for item in itr
+        ismissing(item) && continue
+        acc += item
+        total += 1
+    end
+    if total == 0
+        return missing
+    end
+    return acc / total
+end
+
 function load_population_data(population_filename::String, sim_params::SimulationParams)::Raster{<:Union{Missing, Int}, 2}
     raster_data = Raster(population_filename, lazy=true)
     data = raster_data[X(-126 .. -66), Y(24 .. 50)] # continental US
@@ -200,6 +238,31 @@ function load_airports(airports_list_filename::String, raster::Raster{<:Union{Mi
             (X(Near(row.longitude_deg)), Y(Near(row.latitude_deg)))
         )) for row in eachrow(df)]
     return airports
+end
+
+function compute_airport_weights(
+    sim_params::SimulationParams,
+    compartments::SimulationCompartments,
+    airports::Vector{CartesianIndex{2}}
+)::Weights{Float64}
+    r = sim_params.spread_mechanism.center
+    weights = Float64[]
+    for I in airports
+        if !compartments.valid_matrix[I]
+            push!(weights, 0.0)
+            continue
+        end
+
+        pop = 0
+        for idx in CartesianIndices(sim_params.spread_mechanism.distance_table)
+            sim_params.spread_mechanism.distance_table[idx] == 0.0 && continue
+            dI = I + idx - r
+            checkbounds(Bool, compartments.susceptible_matrix, dI) || continue
+            pop += compartments.susceptible_matrix[dI]
+        end
+        push!(weights, max(pop ^ sim_params.tempering_exponent, 1))
+    end
+    return Weights(weights)
 end
 
 const LOG_VALUES = [log(Float32(k)) for k in 1:255]
@@ -243,15 +306,18 @@ end
 
 function simulate_day!(
     sim_params::SimulationParams,
+    compartments::SimulationCompartments,
     airports::Vector{CartesianIndex{2}},
-    compartments::SimulationCompartments
+    airport_weights::Weights{Float64}
 )
+    fill!(compartments.new_infected_matrix, 0.0)
+    fill!(compartments.new_exposed_matrix, 0.0)
+
     # Infected deaths and recoveries
     @inbounds @threads for I in CartesianIndices(compartments.susceptible_matrix)
         compartments.valid_matrix[I] || continue
         infected = compartments.infected_matrix[I]
         infected == 0 && continue
-        compartments.new_infected_matrix[I] = 0.0
         
         deaths = rand(Binomial(infected, sim_params.death_rate))
         recoveries = rand(Binomial(infected - deaths, sim_params.adjusted_recovery_rate))
@@ -266,8 +332,6 @@ function simulate_day!(
         compartments.valid_matrix[I] || continue
         exposed = compartments.exposed_matrix[I]
         exposed == 0 && continue
-        compartments.new_exposed_matrix[I] = 0.0
-
 
         developments = rand(Binomial(exposed, sim_params.incubation_development_rate))
 
@@ -286,43 +350,39 @@ function simulate_day!(
             compartments.exposed_matrix[I] +
             compartments.infected_matrix[I] +
             compartments.recovered_matrix[I]
+        P_attr = P ^ sim_params.gravity_exponent
         
-        infected_contacts = 0.0
-        exposed_contacts = 0.0
+        infected_contacts = 0
+        exposed_contacts = 0
         
+        # sm = P > sim_params.major_cell_threshold ? sim_params.major_spread_mechanism : sim_params.spread_mechanism
+        sm = sim_params.spread_mechanism
         rng = Random.default_rng()
-        for idx in CartesianIndices(sim_params.distance_table)
-            sim_params.distance_table[idx] < 0.0 && continue
-            dI = I + idx - sim_params.spread_center
+        for idx in CartesianIndices(sm.distance_table)
+            w = sm.distance_table[idx]
+            w == 0.0 && continue
+            dI = I + idx - sm.center
             
             checkbounds(Bool, compartments.infected_matrix, dI) || continue
-            compartments.valid_matrix[I] || continue
+            compartments.valid_matrix[dI] || continue
             
             infected = compartments.infected_matrix[dI]
             exposed = compartments.exposed_matrix[dI]
+
+            w_gravity = P_attr * w / compartments.gravity_weights[dI]
             
-            P_eff = P * sim_params.distance_table[idx]
-            contacts = sim_params.saturated_contacts * (1 - exp(-sim_params.scaling_exponent * P_eff))
+            contacts = (sim_params.min_contacts + (sim_params.saturated_contacts - sim_params.min_contacts)
+                * (1 - exp(-sim_params.scaling_exponent * P))) * w_gravity
 
-            expected_infected_contacts = infected * contacts
-            expected_exposed_contacts = exposed * contacts
-            normal_infected_contacts = clamp(
-                expected_infected_contacts + sqrt(expected_infected_contacts) * randn(rng),
-                0, 2*expected_infected_contacts
-            )
-            normal_exposed_contacts = clamp(
-                expected_exposed_contacts + sqrt(expected_exposed_contacts) * randn(rng),
-                0, 2*expected_exposed_contacts
-            )
+            expected_infected_contacts = rand(rng, Poisson(infected * contacts))
+            expected_exposed_contacts = rand(rng, Poisson(exposed * contacts))
 
-            infected_contacts += 
-                rand_occupancy_with_replacement(
-                    unsafe_trunc(Int, normal_infected_contacts), P
-                )
-            exposed_contacts += 
-                rand_occupancy_with_replacement(
-                    unsafe_trunc(Int, normal_exposed_contacts), P
-                )
+            if expected_infected_contacts > 0
+                infected_contacts += rand_occupancy_with_replacement(expected_infected_contacts, P)
+            end
+            if expected_exposed_contacts > 0
+                exposed_contacts += rand_occupancy_with_replacement(expected_exposed_contacts, P)
+            end
         end
 
         compartments.new_infected_matrix[I] += infected_contacts
@@ -330,45 +390,36 @@ function simulate_day!(
     end
 
     # Collect airport interactions
-    @inbounds @threads for I in airports
-        susceptible_contacts = sim_params.airport_contact_proportion * sum(
-            compartments.susceptible_matrix[(I - sim_params.spread_center):(I + sim_params.spread_center)]
-        )
-        exposed_contacts = sim_params.airport_contact_proportion * sum(
-            compartments.exposed_matrix[(I - sim_params.spread_center):(I + sim_params.spread_center)]
-        )
-        infected_contacts = sim_params.airport_contact_proportion * sum(
-            compartments.infected_matrix[(I - sim_params.spread_center):(I + sim_params.spread_center)]
-        )
-        recovered_contacts = sim_params.airport_contact_proportion * sum(
-            compartments.recovered_matrix[(I - sim_params.spread_center):(I + sim_params.spread_center)]
-        )
+    rng = Random.default_rng()
+    r = sim_params.spread_mechanism.center
+    for I in airports
+        local_exposed = 0
+        local_infected = 0
+        for idx in CartesianIndices(sim_params.spread_mechanism.distance_table)
+            sim_params.spread_mechanism.distance_table[idx] == 0.0 && continue
+            dI = I + idx - r
+            checkbounds(Bool, compartments.infected_matrix, dI) || continue
+            local_exposed += compartments.exposed_matrix[dI]
+            local_infected += compartments.infected_matrix[dI]
+        end
 
-        (infected_contacts == 0 && exposed_contacts == 0) && continue
+        (local_exposed == 0 && local_infected == 0) && continue
 
-        total_contacts = susceptible_contacts + exposed_contacts + infected_contacts + recovered_contacts
+        exposed_travelers = rand(rng, Binomial(local_exposed, sim_params.airport_contact_proportion))
+        infected_travelers = rand(rng, Binomial(local_infected, sim_params.airport_contact_proportion))
 
-        rng = Random.default_rng()
-
-        passengers = rand(rng, Poisson(sim_params.airport_contact_proportion * total_contacts))
-
-        for dI in airports
-            rand(rng) > sim_params.airport_airplane_chance && continue
+        for _ in 1:exposed_travelers
+            dI = sample(rng, airports, airport_weights)
             dI == I && continue
-            for idx in CartesianIndices(sim_params.distance_table)
-                ddI = dI + idx - sim_params.spread_center
-                
-                sim_params.distance_table[idx] < 0.0 && continue
-                checkbounds(Bool, compartments.infected_matrix, ddI) || continue
-                compartments.valid_matrix[ddI] || continue
-                susceptible = compartments.susceptible_matrix[ddI]
-                susceptible == 0 && continue
+            compartments.valid_matrix[dI] || continue
+            compartments.new_exposed_matrix[dI] += sim_params.saturated_contacts
+        end
 
-                compartments.new_infected_matrix[ddI] += 
-                    rand(rng, Binomial(passengers, infected_contacts / total_contacts))
-                compartments.new_exposed_matrix[ddI] += 
-                    rand(rng, Binomial(passengers, exposed_contacts / total_contacts))
-            end
+        for _ in 1:infected_travelers
+            dI = sample(rng, airports, airport_weights)
+            dI == I && continue
+            compartments.valid_matrix[dI] || continue
+            compartments.new_infected_matrix[dI] += sim_params.saturated_contacts
         end
     end
 
@@ -406,6 +457,7 @@ function record_simulation!(
     sim_params::SimulationParams,
     compartments::SimulationCompartments,
     airports::Vector{CartesianIndex{2}},
+    airport_weights::Weights{Float64},
     output_filename::String;
     framerate::Int
 )
@@ -437,7 +489,7 @@ function record_simulation!(
         while frame <= sim_params.max_days && 
             (sum(compartments.infected_matrix) != 0 || sum(compartments.exposed_matrix) != 0)
             frame_t0 = time()
-            simulate_day!(sim_params, airports, compartments)
+            simulate_day!(sim_params, compartments, airports, airport_weights)
 
             push!(historic_day_buffer, frame)
 
@@ -452,37 +504,37 @@ function record_simulation!(
             ax.title = "$(frame) days"
             frame += 1
 
-            # for _ in 1:frames_per_iteration(frame)
-                recordframe!(io)
-            # end
+            recordframe!(io)
             frame_tf = time()
             println("Frame $(frame - 1) took $(round(frame_tf-frame_t0; digits=3)) s ($(sum(compartments.infected_matrix)) infected, $(sum(compartments.exposed_matrix)) exposed)")
         end
         tf = time()
-        lifes = sum(compartments.susceptible_matrix) + sum(compartments.recovered_matrix)
+        susceptible = sum(compartments.susceptible_matrix)
+        recovered = sum(compartments.recovered_matrix)
         deaths = sum(compartments.dead_matrix)
 
-        println("$(lifes) alive, $(deaths) dead ($(round(deaths / (lifes + deaths) * 100; digits=3))% death rate) [sim took $(round(tf-t0; digits=3)) s]")
+        println("$(susceptible) untouched, $(recovered) survived, $(deaths) dead ($(round(deaths / (susceptible + recovered + deaths) * 100; digits=3))% death rate) [sim took $(round(tf-t0; digits=3)) s]")
     end
 end
 
 function run_simulation!(
     sim_params::SimulationParams,
     compartments::SimulationCompartments,
-    airports::Vector{CartesianIndex{2}}
+    airports::Vector{CartesianIndex{2}},
+    airport_weights::Weights{Float64}
 )
     frame = 1
     t0 = time()
     while frame <= sim_params.max_days && (sum(compartments.infected_matrix) != 0 || sum(compartments.exposed_matrix) != 0)
-        simulate_day!(sim_params, airports, compartments)
+        simulate_day!(sim_params, compartments, airports, airport_weights)
         frame += 1
     end
     tf = time()
-
-    lifes = sum(compartments.susceptible_matrix) + sum(compartments.recovered_matrix)
+    susceptible = sum(compartments.susceptible_matrix)
+    recovered = sum(compartments.recovered_matrix)
     deaths = sum(compartments.dead_matrix)
 
-    println("$(lifes) alive, $(deaths) dead ($(round(deaths / (lifes + deaths) * 100; digits=3))% death rate) [sim took $(round(tf-t0; digits=3)) s]")
+    println("$(susceptible) untouched, $(recovered) survived, $(deaths) dead ($(round(deaths / (susceptible + recovered + deaths) * 100; digits=3))% death rate) [sim took $(round(tf-t0; digits=3)) s]")
 end
 
 end
